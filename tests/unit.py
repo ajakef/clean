@@ -111,3 +111,91 @@ def test_clean_incremental_matches_full():
             assert (out[0]['cleanSpec'] > 0).sum() > 0
             for key in ['cleanSpec', 'cross_spec', 'remainingSpec', 'droppedCrossSpec']:
                 assert np.allclose(out[0][key], out[1][key], rtol = 1e-9, atol = 1e-9 * np.abs(out[1][key]).max()), (method, separate_freqs, key)
+
+
+def _polar_transform_loop(spec, sx_list, sy_list, az_start = 0, backazimuth = False):
+    ## the original cell-by-cell version of cleanbf.utils._polar_transform, kept here as a reference
+    az_list = np.arange(36) * 10
+    az_list = ((az_list - az_start) % 360) + az_start
+    r_list = np.concatenate([sx_list[sx_list >= 0], [sx_list.max() + 1e-12]])
+    polar_spec = np.zeros(spec.shape[:-2] + (len(az_list), len(r_list)))
+    for i, sx in enumerate(sx_list):
+        for j, sy in enumerate(sy_list):
+            az = np.arctan2(-sx, -sy) * 180/np.pi if backazimuth else np.arctan2(sx, sy) * 180/np.pi
+            m = np.argmin(np.abs(cleanbf.utils._az_dist(az, az_list)))
+            n = np.argmin(np.abs(r_list - np.sqrt(sx**2 + sy**2)))
+            polar_spec[..., m, n] += spec[..., i, j]
+    return polar_spec[..., :-1], az_list, r_list[:-1]
+
+
+def test_polar_transform_matches_loop():
+    rng = np.random.default_rng(0)
+    for sx, sy in [(np.arange(-4, 4, 0.25),)*2, (np.arange(-4, 4, 0.5), np.arange(-3, 3, 0.25))]:
+        for shape in [(3,), (2, 3)]:
+            spec = rng.random(shape + (len(sx), len(sy)))
+            for kw in [{}, {'backazimuth':True}, {'az_start':-180}]:
+                new, az, r = cleanbf.utils._polar_transform(spec, sx, sy, **kw)
+                old, az_old, r_old = _polar_transform_loop(spec, sx, sy, **kw)
+                assert np.array_equal(az, az_old) and np.array_equal(r, r_old)
+                assert np.allclose(new, old, rtol = 1e-13, atol = 0)
+
+
+def test_steering_vectors_and_factors():
+    st = cleanbf.make_synth_stream(Nt = 400, Nx = 3, Ny = 2)
+    freqs = np.array([1.5, 4, 9.25])
+    sx, sy = np.arange(-3, 3, 0.5), np.arange(-2, 2, 0.25)
+    sv = cleanbf.make_steering_vectors(st, freqs, sx, sy)
+    x = np.array([tr.stats.coordinates['x'] for tr in st]); y = np.array([tr.stats.coordinates['y'] for tr in st])
+    direct = np.exp(-2j * np.pi * freqs[:, None, None, None] * (sx[None, :, None, None] * x + sy[None, None, :, None] * y))
+    assert np.allclose(sv, direct, rtol = 0, atol = 1e-13)
+    assert np.allclose(cleanbf.make_steering_vectors(st, freqs, sx, sy, x = x, y = y), sv)
+    wB = cleanbf.calc_weights(sv)
+    assert np.allclose(np.einsum('fxyi,fxyi->fxy', wB.conj(), wB), 1)
+    a, bT = cleanbf.core._separable_factors(wB)
+    assert np.allclose(a[:, :, None, :] * bT.transpose(0, 2, 1)[:, None, :, :], wB, rtol = 0, atol = 1e-14)
+    ## local (spherical-wave) steering vectors are not separable
+    gx, gy = np.meshgrid([0.1, 0.3, -0.2], [0.2, -0.1], indexing = 'ij') # source grid [3, 2]
+    dist = np.hypot(x - gx[:, :, None], y - gy[:, :, None]) # [3, 2, station]
+    local = np.exp(-2j * np.pi * freqs[:, None, None, None] * dist / 0.34) / dist
+    assert cleanbf.core._separable_factors(cleanbf.calc_weights(local)) is None
+    wB[1, 2, 3, 0] *= 1.5 # one element off is enough
+    assert cleanbf.core._separable_factors(wB) is None
+
+
+def test_clean_factors_match_general():
+    ## the separable-weights shortcut must give the same result as the general code
+    np.random.seed(4)
+    st = cleanbf.make_synth_stream(Nt = 1500, Nx = 3, Ny = 3, sx = [1, -2], sy = [2, 0.5], amp = [1, 0.6], fc = [4, 6], uncorrelatedNoiseAmp = 0.5)
+    s_list = np.arange(-4, 4, 0.2)
+    mask = np.ones((len(st), len(st))); mask[0, 4] = mask[4, 0] = 0
+    for method in ['SC', 'PSF']:
+        for kw in [{}, {'separate_freqs':2}, {'cross_spec_mask':mask}]:
+            fast = cleanbf.clean(st, sxList = s_list, syList = s_list, method = method, verbose = False, **kw)
+            slow = cleanbf.clean(st, sxList = s_list, syList = s_list, method = method, verbose = False, factors = None, **kw)
+            assert fast['factors'] is not None and slow['factors'] is None
+            assert (fast['cleanSpec'] > 0).sum() > 0
+            for key in ['cleanSpec', 'originalSpec', 'remainingSpec', 'remainingCrossSpec']:
+                assert np.allclose(fast[key], slow[key], rtol = 1e-9, atol = 1e-9 * np.abs(slow[key]).max()), (method, kw, key)
+
+
+def test_clean_xy_inputs():
+    ## coordinates given as x and y must give the same result as coordinates stored in the stream
+    np.random.seed(5)
+    st = cleanbf.make_synth_stream(Nt = 800, Nx = 3, Ny = 2, sx = [1], sy = [-2], amp = [1], fc = [6], uncorrelatedNoiseAmp = 0.3)
+    x = np.array([tr.stats.coordinates['x'] for tr in st]); y = np.array([tr.stats.coordinates['y'] for tr in st])
+    s_list = np.arange(-3, 3, 0.25)
+    a = cleanbf.clean(st, sxList = s_list, syList = s_list, verbose = False)
+    b = cleanbf.clean(st, x = x, y = y, sxList = s_list, syList = s_list, verbose = False)
+    assert np.allclose(a['cleanSpec'], b['cleanSpec'])
+
+
+def test_clean_loop_keep_all_data():
+    np.random.seed(2)
+    s_list = np.arange(-3, 3, 0.5)
+    st = cleanbf.make_synth_stream(Nt = 1000, Nx = 3, Ny = 2, sx = [1], sy = [-2], amp = [1], fc = [6], uncorrelatedNoiseAmp = 0.3)
+    a = cleanbf.core.clean_loop(st, loop_step = 3, loop_width = 3, sxList = s_list, syList = s_list, verbose = False)
+    b = cleanbf.core.clean_loop(st, loop_step = 3, loop_width = 3, sxList = s_list, syList = s_list, verbose = False, keep_all_data = False)
+    assert b['all_data'] == [] and len(a['all_data']) == len(a['t'])
+    for key in ['clean', 'original', 'clean_polar', 'clean_polar_back', 'original_sx', 'original_sy']:
+        assert np.array_equal(a[key], b[key])
+

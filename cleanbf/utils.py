@@ -70,32 +70,37 @@ def _az_dist(a, b):
     return ((a - b + 180) % 360) - 180
 
 def _polar_transform(spec, sx_list, sy_list, az_start = 0, backazimuth = False):
+    """
+    Sums a spectrum over (sx, sy) cells into (azimuth, horizontal slowness) bins: 10-degree azimuth bins and the
+    non-negative values of sx_list as slowness bins. Each cell goes to its nearest azimuth and slowness. spec's last
+    two dimensions are [sx, sy]; any dimensions before them (e.g., frequency, or time and frequency) are kept.
+    Returns (polar_spec [..., azimuth, slowness], az_list, r_list).
+    """
+    sx_list = np.asarray(sx_list)
+    sy_list = np.asarray(sy_list)
     az_list = np.arange(36) * 10
     az_list = ((az_list - az_start) % 360) + az_start
 
     r_list = np.concatenate([sx_list[sx_list >= 0], [sx_list.max() + eps]])
-    if len(spec.shape) == 3:
-        polar_spec = np.zeros([spec.shape[0], len(az_list), len(r_list)])
-    elif len(spec.shape) == 4:
-        polar_spec = np.zeros([spec.shape[0], spec.shape[1], len(az_list), len(r_list)])
-    for i, sx in enumerate(sx_list):
-        for j, sy in enumerate(sy_list):
-            if backazimuth:
-                az = np.arctan2(-sx, -sy) * 180/np.pi
-            else:
-                az = np.arctan2(sx, sy) * 180/np.pi
-            r = np.sqrt(sx**2 + sy**2)
-            m = np.argmin(np.abs(_az_dist(az, az_list)))
-            n = np.argmin(np.abs(r_list - r))
-            if len(spec.shape) == 3:
-                polar_spec[:,m,n] += spec[:,i,j]
-            elif len(spec.shape) == 4:
-                polar_spec[:,:,m,n] += spec[:,:,i,j]
+    ## which polar bin each (sx, sy) cell goes to (argmin takes the first of any ties, as the old cell-by-cell loop did)
+    sx, sy = np.meshgrid(sx_list, sy_list, indexing = 'ij')
+    if backazimuth:
+        az = np.arctan2(-sx, -sy) * 180/np.pi
+    else:
+        az = np.arctan2(sx, sy) * 180/np.pi
+    r = np.sqrt(sx**2 + sy**2)
+    m = np.argmin(np.abs(_az_dist(az[:, :, None], az_list)), axis = 2)
+    n = np.argmin(np.abs(r_list - r[:, :, None]), axis = 2)
+    target = (m * len(r_list) + n).ravel() # flattened (azimuth, slowness) bin of each flattened cell
+    ## sum the cells of each bin: sort cells by bin, then add up each run of cells with np.add.reduceat
+    lead_shape = spec.shape[:-2]
+    flat = np.asarray(spec).reshape(lead_shape + (len(sx_list) * len(sy_list),))
+    order = np.argsort(target, kind = 'stable')
+    bins, starts = np.unique(target[order], return_index = True)
+    polar_spec = np.zeros(lead_shape + (len(az_list) * len(r_list),))
+    polar_spec[..., bins] = np.add.reduceat(flat[..., order], starts, axis = -1)
+    polar_spec = polar_spec.reshape(lead_shape + (len(az_list), len(r_list)))
     # drop the last r (unphysical excessive slowness)
     r_list = r_list[:-1]
-    if len(spec.shape) == 3:
-        polar_spec = polar_spec[:,:,:-1]
-    elif len(spec.shape)==4:
-        polar_spec = polar_spec[:,:,:,:-1]
-       
+    polar_spec = polar_spec[..., :-1]
     return (polar_spec, az_list, r_list)

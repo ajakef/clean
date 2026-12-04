@@ -6,6 +6,12 @@ import obspy
 from obspy.signal.invsim import cosine_taper
 from obspy.signal.util import next_pow_2
 import obspy.signal.array_analysis
+import scipy.stats
+import contextlib
+try: # optional: limits BLAS threads during the cleaning loop (see clean_step)
+    from threadpoolctl import threadpool_limits as _threadpool_limits
+except ImportError:
+    _threadpool_limits = None
 
 from cleanbf.utils import _polar_transform, get_coordinates
 from cleanbf.plots import image
@@ -21,25 +27,31 @@ from cleanbf.plots import image
 eps = 1e-12
 
 
-def make_steering_vectors(stream, freqs, xSlowness, ySlowness = [0]):
-    # plane wave steering vector dimensions are 
-    # nf, nsx, nsy, nsta
-    # exp(1j * 2 * pi * f * dt)
-    geometry_array = get_coordinates(stream)
-    if isinstance(geometry_array, list) or isinstance(geometry_array, pd.DataFrame):
-        geometry_array = np.array(geometry_array.loc[:,['x', 'y']])
-    fs = stream[0].stats.sampling_rate
-    #deltaf = freqs[1] - freqs[0]
+def make_steering_vectors(stream, freqs, xSlowness, ySlowness = [0], x = None, y = None):
+    """
+    Plane-wave steering vectors exp(-2j pi f (sx x + sy y)), dimensions [freq, sx, sy, station].
+    Station coordinates (km) come from x and y if both are given, otherwise from the stream.
+    """
+    if (x is not None) and (y is not None):
+        geometry_array = np.column_stack([np.ravel(x), np.ravel(y)]).astype(float)
+    else:
+        geometry_array = get_coordinates(stream)
+        if isinstance(geometry_array, list) or isinstance(geometry_array, pd.DataFrame):
+            geometry_array = np.array(geometry_array.loc[:,['x', 'y']], dtype = float)
+    return _plane_wave_steering(geometry_array, freqs, xSlowness, ySlowness)
 
-    nf = len(freqs)
-    nsta = geometry_array.shape[0]
-    nsx = len(xSlowness)
-    nsy = len(ySlowness)
-
-    ff, sx, sy, array_xx = np.meshgrid(freqs, xSlowness, ySlowness, geometry_array[:,0], indexing = 'ij')
-    ff, sx, sy, array_yy = np.meshgrid(freqs, xSlowness, ySlowness, geometry_array[:,1], indexing = 'ij')
-    steering_vectors = np.exp(-2j * np.pi * ff * (sx*array_xx + sy*array_yy))
-    return steering_vectors
+def _plane_wave_steering(xy, freqs, xSlowness, ySlowness):
+    """
+    Plane-wave steering vectors for station coordinates xy [station, (x, y)], dimensions [freq, sx, sy, station].
+    exp(-2j pi f (sx x + sy y)) is the product of an sx factor and an sy factor, so only those two small sets of
+    exponentials are calculated, followed by one product (much faster than one exponential per element; the
+    same to rounding error).
+    """
+    xy = np.asarray(xy, dtype = float)
+    f = np.asarray(freqs, dtype = float)[:, None, None]
+    ex = np.exp(-2j * np.pi * f * np.asarray(xSlowness, dtype = float)[None, :, None] * xy[None, None, :, 0]) # freq, sx, station
+    ey = np.exp(-2j * np.pi * f * np.asarray(ySlowness, dtype = float)[None, :, None] * xy[None, None, :, 1]) # freq, sy, station
+    return ex[:, :, None, :] * ey[:, None, :, :]
     
 def make_steering_vectors_local(stream, geometry_src, freqs, c = 0.340):
     # plane wave steering vector dimensions are 
@@ -220,42 +232,95 @@ def calc_cross_spectrum(stream, offset=0, taper=None, taper_param = 4, raw=False
 ####################################################
 ####################################################
 def calc_weights(steering_vectors):
-    # denominator: RSS over stations for each freq and source. 
-    weights_denom = np.sqrt(np.einsum('ijkl,ijkl->ijk', (steering_vectors**1).conj(), steering_vectors**1))
-    weights = steering_vectors.copy()#.conj() # freq, sx, sy, station
-    for i in range(weights.shape[3]):
-        weights[:,:,:,i] /= weights_denom    
-    ## now, sum of squares over stations is 1 for every freq-sx-sy combo
-    return weights
- 
-def _beam_power(cross_spec, W, mask = None):
     """
-    Complex beam power w^H (C * mask) w for every frequency and source (abs not taken).
+    Steering vectors normalized so that the sum of squared magnitudes over stations is 1 for every
+    frequency and source. Dimensions are the same as steering_vectors (freq, sx, sy, station).
+    """
+    return steering_vectors / np.linalg.norm(steering_vectors, axis = 3, keepdims = True)
+
+def _separable_factors(weights):
+    """
+    For plane-wave weights on a slowness grid, each weight is the product of an sx part and an sy part:
+    weights[k, x, y, i] = a[k, x, i] * b[k, y, i]. That lets beam powers be found with small matrix products
+    instead of reading the whole (large) weights array; see _beam_power and clean_step.
+
+    Returns (a [freq, sx, station], bT [freq, station, sy]) if weights [freq, sx, sy, station] can be written that
+    way (checked for every element, to 1e-10 relative), or None if not (e.g., local sources). The check takes about
+    as long as one beam power calculation, so clean() returns the factors for reuse (see clean_loop).
+    """
+    if (not isinstance(weights, np.ndarray)) or (weights.ndim != 4) or (not np.iscomplexobj(weights)):
+        return None
+    return _find_separable_factors(weights)
+
+def _find_separable_factors(weights):
+    nf, nsx, nsy, nsta = weights.shape
+    if (nsx < 2) or (nsy < 2):
+        return None # nothing to gain
+    corner = weights[:, 0, 0, :] # freq, station
+    if not np.all(np.abs(corner) > 1e-6 * np.abs(corner).max(axis = 1, keepdims = True)):
+        return None
+    a = np.ascontiguousarray(weights[:, :, 0, :]) # freq, sx, station
+    b = weights[:, 0, :, :] / corner[:, None, :] # freq, sy, station
+    for k in range(nf):
+        tol = 1e-10 * np.abs(a[k]).max() * np.abs(b[k]).max()
+        if not (np.abs(a[k][:, None, :] * b[k][None, :, :] - weights[k]).max() <= tol): # also False for nan
+            return None
+    return a, np.ascontiguousarray(b.transpose(0, 2, 1))
+
+def _is_hermitian(C):
+    ## C: [station, station, freq]
+    return np.allclose(C, C.conj().transpose(1, 0, 2), rtol = 0, atol = 1e-12 * np.abs(C).max())
+
+def _beam_power(cross_spec, W, mask = None, factors = None):
+    """
+    Beam power w^H (C * mask) w for every frequency and source (abs not taken).
     cross_spec: [station, station, freq]; W: weights with the two slowness axes combined, [freq, source, station];
     mask: optional [station, station] matrix multiplied into the cross-spectrum. Returns [freq, source].
     Uses one matrix product per frequency; a multi-array einsum is much slower because numpy runs it as a plain
     nested loop.
+    factors: optional output of _separable_factors(weights). If given and C * mask is Hermitian (as cross-spectra
+    are), the beam power is real, and it is found from station pairs and the small factors instead (about 2.5x
+    faster for 20 stations on an 80 x 80 grid). The result is then real-valued (the imaginary part is zero to
+    rounding error anyway).
     """
+    Cm = cross_spec if mask is None else cross_spec * np.asarray(mask)[:, :, None]
+    if (factors is not None) and _is_hermitian(Cm):
+        ## w = a (x) b, so w^H C w = sum over pairs i<=j of m_ij Re(conj(a_xi) a_xj C_ij conj(b_yi) b_yj)
+        ## (m = 1 on the diagonal, 2 off it): one [sx, pair] x [pair, sy] matrix product per frequency
+        a, bT = factors
+        nsta = a.shape[2]
+        iu, ju = np.triu_indices(nsta)
+        Cp = Cm[iu, ju, :].T * np.where(iu == ju, 1.0, 2.0) # freq, pair
+        A = a[:, :, iu].conj() * a[:, :, ju] * Cp[:, None, :] # freq, sx, pair
+        B = bT[:, iu, :].conj() * bT[:, ju, :] # freq, pair, sy
+        return np.matmul(A, B).real.reshape(a.shape[0], -1)
     nf, nsrc, nsta = W.shape
     out = np.empty((nf, nsrc), dtype = np.result_type(W, cross_spec))
     for k in range(nf):
-        Ck = cross_spec[:,:,k] if mask is None else cross_spec[:,:,k] * mask
+        Ck = Cm[:,:,k]
         Y = W[k] @ Ck.conj() # [source, station]: complex conjugate of w^H C, without copying W to conjugate it
         np.conjugate(Y, out = Y)
         out[k] = np.einsum('sj,sj->s', Y, W[k])
     return out
 
-def calc_freq_slowness_spec(cross_spec, steering_vectors = None, weights = None, freq_to_use = None, mask = None):
+def calc_freq_slowness_spec(cross_spec, steering_vectors = None, weights = None, freq_to_use = None, mask = None, factors = 'auto'):
+    """
+    Beam power |w^H (C * mask) w| for every frequency and slowness, [freq, sx, sy]. factors: 'auto' (check whether
+    the weights are separable plane-wave weights, see _separable_factors), None (don't), or a previous result of
+    _separable_factors(weights).
+    """
     if weights is None:
         weights = calc_weights(steering_vectors)
     nf, nsx, nsy, nsta = weights.shape
-    P = np.abs(_beam_power(cross_spec, weights.reshape(nf, nsx * nsy, nsta), mask))
+    if isinstance(factors, str):
+        factors = _separable_factors(weights)
+    P = np.abs(_beam_power(cross_spec, weights.reshape(nf, nsx * nsy, nsta), mask, factors = factors))
     if freq_to_use is not None:
         P *= np.abs(np.asarray(freq_to_use))[:, None] # same as weighting inside the abs
     return P.reshape(nf, nsx, nsy) # n_freq x n_slow x n_slow; absolute power over f, sx,sy
 
 def clean_step(cleanSpec, cross_spec, wB, phi, stopF, separate_freqs, verbose, sxList, syList, show_plots, cross_spec_mask, method = 'PSF',
-               incremental = True):
+               incremental = True, beam_power = None, factors = 'auto', blas_threads = 1):
     """
     The cleaning loop used by clean(); see clean() for the parameters. cross_spec and cleanSpec are changed in place.
 
@@ -264,6 +329,19 @@ def clean_step(cleanSpec, cross_spec, wB, phi, stopF, separate_freqs, verbose, s
          power is found with one matrix-vector product per frequency instead of a full recalculation. The result is
          the same to rounding error, and much faster. If False (or with any other mask), the beam power is
          recalculated in full every iteration.
+    beam_power: optional beam power of the starting cross_spec, [freq, sx * sy] (as calculated by clean() for its
+         originalSpec), to save calculating it again. Used only when the incremental update is used, and changed in
+         place.
+    factors: 'auto' (default) checks whether wB are plane-wave weights on a slowness grid (see _separable_factors);
+         if so, the beam powers and their updates are found from small factors of the weights instead of the whole
+         weights array, which is much faster. None: don't use factors. Or the factors themselves, from
+         _separable_factors(wB), to skip the check.
+    blas_threads: number of threads the BLAS library (used by numpy for matrix products) may use during the cleaning
+         loop, or None to leave it as is. Each iteration's matrix products are small, and starting BLAS threads for
+         each one can take longer than the product itself: on a 2-core laptop, the default (4 threads) made the
+         loop about 2x slower than 1 thread. Needs the optional package threadpoolctl; without it, this does
+         nothing (setting the environment variable OPENBLAS_NUM_THREADS=1 before starting Python has the same
+         effect, but for everything).
     """
     originalCrossSpec = cross_spec.copy()
     dropped_power = 0 * cross_spec
@@ -271,89 +349,117 @@ def clean_step(cleanSpec, cross_spec, wB, phi, stopF, separate_freqs, verbose, s
     nf, nsx, nsy = wB.shape[:3]
     W = wB.reshape(nf, nsx * nsy, nsta) # freq, source, station (a view, not a copy)
     incremental = incremental and np.all(cross_spec_mask == 1)
+    if isinstance(factors, str):
+        factors = _separable_factors(wB)
     done = False
     positive_freqs = np.ones(cross_spec.shape[2]) # these get set to zero when a frequency's power starts to get negative
     count = 0
-    while not done:
-        count += 1
-        ## calculate frequency-slowness spectrum
-        if (count == 1) or not incremental:
-            beam_power = _beam_power(cross_spec, W, None if incremental else cross_spec_mask) # complex; freq, source
-        P = (np.abs(beam_power) * positive_freqs[:, None]).reshape(nf, nsx, nsy)
-        if separate_freqs == 1:  ## use this code to pick best slowness AND best frequency
-            f_inds,imax,jmax= np.where(P == P.max()); f_inds = f_inds[:1]; imax=imax[0]; jmax=jmax[0]; #kmax=kmax[0]
-            f_inds = f_inds == np.arange(len(positive_freqs)) ## convert f_inds to bool
-            Pmax = P[f_inds,imax,jmax]
-            Ptotal = (np.einsum('iik->k', np.abs(cross_spec)) * positive_freqs)[f_inds]
-        elif separate_freqs == 2: ## try to be smart about which frequencies to work with
-            PP = np.abs(np.einsum('ijk->jk', P))
-            Pmax = PP.max()
-            imax,jmax = np.where(PP == Pmax); imax=imax[0]; jmax=jmax[0]
-            ## pick freqs that, at imax & jmax, are 1) near their max power and 2) significant
-            #breakpoint()
-            f_inds = (P[:,imax,jmax] > np.einsum('iik->k', np.abs(cross_spec)) / 
-                               (1 + (nsta-1)/stopF)) & (P[:,imax,jmax] > (0.99*np.amax(P, (1,2))))
-            Ptotal = np.einsum('iik->', np.abs(cross_spec[:,:,f_inds]))
-            Pmax = np.sum(P[f_inds, imax, jmax])
-        else: ## pick best slowness over all frequencies
-            PP = np.abs(np.einsum('ijk->jk', P))
-            Pmax = PP.max()
-            imax,jmax = np.where(PP == Pmax); imax=imax[0]; jmax=jmax[0]
-            #f_inds = cross_spec[0,0,:]*0 > -1 # throwaway to mean all f indices
-            f_inds = (positive_freqs == 1)
-            Ptotal = np.einsum('iik->', np.abs(cross_spec[:,:,f_inds]))
-            Pmax = np.sum(P[f_inds, imax, jmax])
+    if factors is not None: ## the sy factors in real form, for the incremental update (see below)
+        bT = factors[1]
+        B2 = np.concatenate([np.concatenate([bT.real, bT.imag], axis = 2),
+                             np.concatenate([-bT.imag, bT.real], axis = 2)], axis = 1) # freq, 2 station, 2 sy
+    limit = (_threadpool_limits(limits = blas_threads, user_api = 'blas') if (_threadpool_limits is not None) and blas_threads
+             else contextlib.nullcontext())
+    with limit:
+        while not done:
+            count += 1
+            ## calculate frequency-slowness spectrum
+            if (count == 1) and incremental and (beam_power is not None):
+                beam_power = np.asarray(beam_power).reshape(nf, nsx * nsy)
+            elif (count == 1) or not incremental:
+                beam_power = _beam_power(cross_spec, W, None if incremental else cross_spec_mask, factors = factors) # freq, source
+            absP = np.abs(beam_power) # freq, source
+            P = None # the full [freq, sx, sy] map; with separate_freqs = 0 it's needed only at the end (remainingSpec)
+            if separate_freqs != 0:
+                P = (absP * positive_freqs[:, None]).reshape(nf, nsx, nsy)
+            if separate_freqs == 1:  ## use this code to pick best slowness AND best frequency
+                f_inds,imax,jmax= np.where(P == P.max()); f_inds = f_inds[:1]; imax=imax[0]; jmax=jmax[0]; #kmax=kmax[0]
+                f_inds = f_inds == np.arange(len(positive_freqs)) ## convert f_inds to bool
+                Pmax = P[f_inds,imax,jmax]
+                Ptotal = (np.einsum('iik->k', np.abs(cross_spec)) * positive_freqs)[f_inds]
+            elif separate_freqs == 2: ## try to be smart about which frequencies to work with
+                PP = np.abs(np.einsum('ijk->jk', P))
+                Pmax = PP.max()
+                imax,jmax = np.where(PP == Pmax); imax=imax[0]; jmax=jmax[0]
+                ## pick freqs that, at imax & jmax, are 1) near their max power and 2) significant
+                #breakpoint()
+                f_inds = (P[:,imax,jmax] > np.einsum('iik->k', np.abs(cross_spec)) / 
+                                   (1 + (nsta-1)/stopF)) & (P[:,imax,jmax] > (0.99*np.amax(P, (1,2))))
+                Ptotal = np.einsum('iik->', np.abs(cross_spec[:,:,f_inds]))
+                Pmax = np.sum(P[f_inds, imax, jmax])
+            else: ## pick best slowness over all frequencies
+                PP = positive_freqs @ absP # power summed over the frequencies still in use, for each source
+                imax, jmax = divmod(int(np.argmax(PP)), nsy) # the first maximum, as np.where(PP == PP.max()) gives
+                #f_inds = cross_spec[0,0,:]*0 > -1 # throwaway to mean all f indices
+                f_inds = (positive_freqs == 1)
+                Ptotal = np.einsum('iik->', np.abs(cross_spec[:,:,f_inds]))
+            Ppeak = absP[:, imax * nsy + jmax] * positive_freqs # power at the peak at each frequency
+            if separate_freqs == 0:
+                Pmax = np.sum(Ppeak[f_inds])
 
-        ## Test whether the optimum slowness is coherent enough. If yes, adjust outputs accordingly. If not, break.
-        stopCondition = Ptotal/(1 + (nsta-1)/stopF)
-        remainingPower = np.abs(np.einsum('iij->', cross_spec) / np.einsum('iij->', originalCrossSpec))
-        if (Pmax > stopCondition) and (remainingPower > 0.001):
-            done = False
-            ## compToRemove is amp * u u^H at each frequency (amp: freq; u: freq, station)
-            if method == 'PSF': ## remove a modeled plane wave at the peak slowness
-                compToRemove = phi * np.einsum('i,ij,ik->jki',P[:,imax,jmax], wB[:,imax,jmax,:],
-                                         wB[:,imax,jmax,:].conj())
-                amp, u = phi * P[:,imax,jmax], wB[:,imax,jmax,:]
-            elif method == 'SC': ## remove the part of the cross-spectrum coherent with the peak beam (Sijtsma 2007)
-                ## for a single source C = a^2 u u^H, (Cw)(Cw)^H/(w^H C w) = a^2 u u^H exactly, even if u isn't a plane wave
-                w = wB[:,imax,jmax,:] # freq, station
-                Cw = np.einsum('jki,ik->ij', cross_spec, w) # freq, station
-                wCw = np.real(np.einsum('ij,ij->i', w.conj(), Cw)) # freq; unmasked beam power
-                compToRemove = phi * np.einsum('ij,ik,i->jki', Cw, Cw.conj(), 1/(wCw + eps))
-                amp, u = phi / (wCw + eps), Cw
-            else:
-                raise ValueError("method must be 'PSF' or 'SC'")
-            ## Drop frequencies whose station powers would go (nearly) negative after removing this component.
-            ## (all frequencies tested at once; each is judged by its own station powers only)
-            f_idx = np.where(f_inds)[0]
-            diags = (np.einsum('iik->ik', cross_spec[:,:,f_idx]) - np.einsum('iik->ik', compToRemove[:,:,f_idx])) # station, freq
-            negative = np.real(np.mean(diags, axis = 0)) < np.std(diags, axis = 0) # allow some negativity, but not much
-            for i in f_idx[negative]:
-                if verbose: print('Dropping freq index %d due to negative power' %i)
-            drop = f_idx[negative]
-            positive_freqs[drop] = 0
-            dropped_power[:,:,drop] = cross_spec[:,:,drop]
+            ## Test whether the optimum slowness is coherent enough. If yes, adjust outputs accordingly. If not, break.
+            stopCondition = Ptotal/(1 + (nsta-1)/stopF)
+            remainingPower = np.abs(np.einsum('iij->', cross_spec) / np.einsum('iij->', originalCrossSpec))
+            if (Pmax > stopCondition) and (remainingPower > 0.001):
+                done = False
+                ## compToRemove is amp * u u^H at each frequency (amp: freq; u: freq, station)
+                if method == 'PSF': ## remove a modeled plane wave at the peak slowness
+                    compToRemove = phi * np.einsum('i,ij,ik->jki',Ppeak, wB[:,imax,jmax,:],
+                                             wB[:,imax,jmax,:].conj())
+                    amp, u = phi * Ppeak, wB[:,imax,jmax,:]
+                elif method == 'SC': ## remove the part of the cross-spectrum coherent with the peak beam (Sijtsma 2007)
+                    ## for a single source C = a^2 u u^H, (Cw)(Cw)^H/(w^H C w) = a^2 u u^H exactly, even if u isn't a plane wave
+                    w = wB[:,imax,jmax,:] # freq, station
+                    Cw = np.einsum('jki,ik->ij', cross_spec, w) # freq, station
+                    wCw = np.real(np.einsum('ij,ij->i', w.conj(), Cw)) # freq; unmasked beam power
+                    compToRemove = phi * np.einsum('ij,ik,i->jki', Cw, Cw.conj(), 1/(wCw + eps))
+                    amp, u = phi / (wCw + eps), Cw
+                else:
+                    raise ValueError("method must be 'PSF' or 'SC'")
+                ## Drop frequencies whose station powers would go (nearly) negative after removing this component.
+                ## (all frequencies tested at once; each is judged by its own station powers only)
+                f_idx = np.where(f_inds)[0]
+                diags = (np.einsum('iik->ik', cross_spec[:,:,f_idx]) - np.einsum('iik->ik', compToRemove[:,:,f_idx])) # station, freq
+                negative = np.real(np.mean(diags, axis = 0)) < np.std(diags, axis = 0) # allow some negativity, but not much
+                for i in f_idx[negative]:
+                    if verbose: print('Dropping freq index %d due to negative power' %i)
+                drop = f_idx[negative]
+                positive_freqs[drop] = 0
+                dropped_power[:,:,drop] = cross_spec[:,:,drop]
 
-            # this section causes problems with separate_freqs = 1...comment for now                        
-            #if np.sum(compToRemove[:,:,f_inds & (positive_freqs == 1)]) == 0:
-            #    breakpoint()
+                # this section causes problems with separate_freqs = 1...comment for now                        
+                #if np.sum(compToRemove[:,:,f_inds & (positive_freqs == 1)]) == 0:
+                #    breakpoint()
 
-            ## if remaining power is > 1, there's a problem
-            #if remainingPower > (1+1e-9):
-            #    breakpoint()
-            cleanSpec[f_inds, imax, jmax] += phi * P[f_inds, imax, jmax] * positive_freqs[f_inds]
-            if show_plots:
-                plot_slowness_spectrum(cross_spec, compToRemove, cleanSpec, originalCrossSpec, wB, sxList, syList, count)
+                ## if remaining power is > 1, there's a problem
+                #if remainingPower > (1+1e-9):
+                #    breakpoint()
+                cleanSpec[f_inds, imax, jmax] += phi * Ppeak[f_inds] * positive_freqs[f_inds]
+                if show_plots:
+                    plot_slowness_spectrum(cross_spec, compToRemove, cleanSpec, originalCrossSpec, wB, sxList, syList, count)
                 
-            cross_spec[:,:,f_inds] -= np.einsum('ij,ijk,k->ijk', cross_spec_mask, compToRemove, positive_freqs)[:,:,f_inds]
-            if incremental: ## each beam's power drops by w^H (amp u u^H) w = amp |w^H u|^2, at the frequencies just changed
-                for k in np.where(f_inds & (positive_freqs == 1))[0]:
-                    wu = np.einsum('si,i->s', W[k], u[k].conj()) # complex conjugate of w^H u, for every source (einsum is faster than @ here)
-                    beam_power[k] -= amp[k] * (wu.real**2 + wu.imag**2)
-            #cross_spec = DropNegatives(cross_spec) ## shouldn't run anymore but sends an alert if it does
-            if verbose: print('sx %.3f, sy %.3f, p/stop %.3f, remaining %.3f' % (sxList[imax], syList[jmax], Pmax/stopCondition, remainingPower))
-        else:
-            done = True
+                cross_spec[:,:,f_inds] -= np.einsum('ij,ijk,k->ijk', cross_spec_mask, compToRemove, positive_freqs)[:,:,f_inds]
+                if incremental: ## each beam's power drops by w^H (amp u u^H) w = amp |w^H u|^2, at the frequencies just changed
+                    ks = np.where(f_inds & (positive_freqs == 1))[0]
+                    if factors is not None: ## w = a (x) b, so all of a frequency's w^H u values are one small matrix product
+                        if len(ks) == nf: ks = slice(None) # avoids copying
+                        A = factors[0][ks] * u[ks].conj()[:, None, :] # freq, sx, station
+                        ## A @ bT (the conjugate of w^H u) in real arithmetic, which is faster: [Re A, Im A] @ B2
+                        R = np.matmul(np.concatenate([A.real, A.imag], axis = 2), B2[ks]) # freq, sx, [Re, Im] x sy
+                        np.square(R, out = R)
+                        wu2 = R[:, :, :nsy] + R[:, :, nsy:] # |w^H u|^2
+                        wu2 *= amp[ks, None, None]
+                        beam_power[ks] -= wu2.reshape(-1, nsx * nsy)
+                    else:
+                        for k in ks:
+                            wu = np.einsum('si,i->s', W[k], u[k].conj()) # complex conjugate of w^H u, for every source (einsum is faster than @ here)
+                            beam_power[k] -= amp[k] * (wu.real**2 + wu.imag**2)
+                #cross_spec = DropNegatives(cross_spec) ## shouldn't run anymore but sends an alert if it does
+                if verbose: print('sx %.3f, sy %.3f, p/stop %.3f, remaining %.3f' % (sxList[imax], syList[jmax], Pmax/stopCondition, remainingPower))
+            else:
+                done = True
+                if P is None:
+                    P = (absP * positive_freqs[:, None]).reshape(nf, nsx, nsy)
 
     return {'cleanSpec':cleanSpec, 'cross_spec':cross_spec, 'remainingSpec':P, 'droppedCrossSpec':dropped_power}
 
@@ -397,19 +503,25 @@ def plot_slowness_spectrum(cross_spec, compToRemove, cleanSpec, originalCrossSpe
 def clean_loop(stream, loop_step = 1, loop_width=2, x = None, y = None, sxList = None, syList = None, phi = 0.1, p_value = 0.01, 
           win_length_sec = 1, freq_bin_width = 1, freq_min = 0, freq_max = 15, separate_freqs = 0,
           rawFT = False, taper = 'Tukey', taper_param = 4, prewhiten = False,
-          show_plots = False, verbose = True, method = 'PSF'):
+          show_plots = False, verbose = True, method = 'PSF', keep_all_data = True):
     """
     Runs clean() on successive time windows of a stream (each loop_width seconds long, starting every
     loop_step seconds). Steering vectors and weights are calculated once, for the first window, and
     reused for the rest. Other parameters are described in clean().
 
+    keep_all_data: if True, 'all_data' in the output is a list of the full clean() output for each window
+         (several MB per window for an 80 x 80 slowness grid: original, clean, and remaining
+         frequency-slowness spectra and cross-spectra). If False, 'all_data' is an empty list, which saves
+         that memory for long streams.
+
     Returns a dict with window times, original and clean spectra, and the original peak slowness,
-    azimuth, and power of each window. 'all_data' is a list of the full clean() output for each window.
+    azimuth, and power of each window.
     """
     t1 = loop_start = stream[0].stats.starttime
     loop_end = stream[0].stats.endtime
     nt = int(1 + (loop_end - loop_start - loop_width) // loop_step)
     weights = None # calculated by the first window, then reused
+    factors = 'auto' # likewise
     
     for i in range(nt):
         st = stream.slice(t1, t1 + loop_width)
@@ -419,8 +531,8 @@ def clean_loop(stream, loop_step = 1, loop_width=2, x = None, y = None, sxList =
                        win_length_sec = win_length_sec, freq_bin_width = freq_bin_width, freq_min = freq_min, 
                        freq_max = freq_max, sxList = sxList, syList = syList, rawFT = rawFT, taper = taper, 
                        taper_param = taper_param, prewhiten = prewhiten, show_plots = show_plots, method = method,
-                       weights = weights)
-        weights = result['weights']
+                       weights = weights, factors = factors)
+        weights, factors = result['weights'], result['factors']
         if i == 0: # allocate the output variables
             freq, sxList, syList = result['freq'], result['sx'], result['sy']
             output = {'t':np.zeros(nt), 'sx':sxList, 'sy':syList, 'f':freq, 
@@ -431,7 +543,8 @@ def clean_loop(stream, loop_step = 1, loop_width=2, x = None, y = None, sxList =
                       'all_data':[]}
         ## populate the output variables
         output['t'][i] = halftime
-        output['all_data'].append(result)
+        if keep_all_data:
+            output['all_data'].append(result)
         output['clean'][i,:,:,:] = result['cleanSpec']
         output['original'][i,:,:] = np.einsum('ijk->jk',result['originalSpec'])
         j_sx, k_sy = np.unravel_index(np.argmax(output['original'][i,:,:]), output['original'][i,:,:].shape)
@@ -454,7 +567,7 @@ def clean(stream, x = None, y = None, sxList = None, syList = None, phi = 0.1, p
           win_length_sec = 1, freq_bin_width = 1, freq_min = 0, freq_max = 15, separate_freqs = 0,
           rawFT = False, taper = 'Tukey', taper_param = 4, prewhiten = False, 
           show_plots = False, verbose = True, steering_vectors = None, cross_spec = None, freqList = None,
-          cross_spec_mask = None, criterion_function = None, method = 'PSF', weights = None):
+          cross_spec_mask = None, criterion_function = None, method = 'PSF', weights = None, factors = 'auto'):
     """
     Iteratively deconvolves array response from cross-spectrum, stopping when the F statistic drops
     below a threshold and resulting in a sparse 3-D array (frequency, x-slowness, y-slowness).
@@ -493,6 +606,9 @@ def clean(stream, x = None, y = None, sxList = None, syList = None, phi = 0.1, p
     weights: normalized steering vectors (the 'weights' entry of a previous result, same dimensions). If
          given, steering_vectors are not needed and weights are not recalculated, which saves time when
          cleaning many windows with the same geometry, frequencies, and slownesses (see clean_loop).
+    factors: the 'factors' entry of a previous result with the same weights, to skip checking whether the weights
+         are plane-wave weights on a slowness grid (which allows a much faster calculation). 'auto' (default)
+         checks; None never uses the faster calculation.
     cross_spec: if the cross spectrum has already been calculated, it can be provided to save time.
     cross_spec_mask: matrix of zeros and ones indicating which station pairs should be considered. 
     By default, all station pairs are used; however, the user might want to only consider station 
@@ -541,23 +657,29 @@ def clean(stream, x = None, y = None, sxList = None, syList = None, phi = 0.1, p
         wB = weights
     else:
         if steering_vectors is None:
-            steering_vectors = make_steering_vectors(stream, freqList, sxList, syList)
+            steering_vectors = make_steering_vectors(stream, freqList, sxList, syList, x = x, y = y)
         wB = calc_weights(steering_vectors)
     ## save the spectra before cleaning
     originalCrossSpec = cross_spec.copy()
-    originalSpec = calc_freq_slowness_spec(cross_spec, weights = wB) # n_freq x n_slow x n_slow; absolute power over f, sx,sy
+    nf, nsx, nsy = wB.shape[:3]
+    if isinstance(factors, str):
+        factors = _separable_factors(wB)
+    beam_power = _beam_power(cross_spec, wB.reshape(nf, nsx * nsy, nsta), factors = factors) # clean_step reuses this
+    originalSpec = np.abs(beam_power).reshape(nf, nsx, nsy) # n_freq x n_slow x n_slow; absolute power over f, sx,sy
     ## Run the cleaning loop
     if verbose:
         print('Beginning cleaning loop')
         print('[sxList[imax], syList[jmax], Pmax/stopCondition]')
     cleanSpec = np.zeros(wB.shape[:3])
-    clean_output = clean_step(cleanSpec, cross_spec, wB, phi, stopF, separate_freqs, verbose, sxList, syList, show_plots, cross_spec_mask, method = method)
+    clean_output = clean_step(cleanSpec, cross_spec, wB, phi, stopF, separate_freqs, verbose, sxList, syList, show_plots, cross_spec_mask, method = method,
+                              beam_power = beam_power, factors = factors)
     cleanSpec, cross_spec, remainingSpec, droppedCrossSpec = [clean_output[i] for i in ['cleanSpec', 'cross_spec', 'remainingSpec', 'droppedCrossSpec']]
 
     ## Print the remaining power and original power, and return
     print('Remaining power fraction: %.3f' % np.abs(np.einsum('iij->', cross_spec) / np.einsum('iij->', originalCrossSpec)))
     return {'cleanSpec':cleanSpec, 'originalSpec':originalSpec, 'remainingSpec':remainingSpec, 'remainingCrossSpec':cross_spec, 
-            'originalCrossSpec':originalCrossSpec, 'droppedCrossSpec':droppedCrossSpec, 'sx':sxList, 'sy':syList, 'freq':freqList, 'weights':wB}
+            'originalCrossSpec':originalCrossSpec, 'droppedCrossSpec':droppedCrossSpec, 'sx':sxList, 'sy':syList, 'freq':freqList, 'weights':wB,
+            'factors':factors}
 
 #####################
 def _process_inputs(stream, x = None, y = None, sxList = None, syList = None):
@@ -578,7 +700,7 @@ def _process_inputs(stream, x = None, y = None, sxList = None, syList = None):
         except:
             staLoc = obspy.signal.array_analysis.get_geometry(stream, 'xy')
     else:
-        staLoc = np.array([x,y])
+        staLoc = np.column_stack([np.ravel(x), np.ravel(y)]) # station, (x, y)
     
     ## work out the slownesses to test
     defaultSlownessList = np.arange(-0.004, 0.004, 0.0001) * 1000 # sec/km, for obspy consistency

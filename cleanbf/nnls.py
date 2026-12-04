@@ -72,7 +72,7 @@ def nnls_beamform(stream, x = None, y = None, sxList = None, syList = None, win_
     if cross_spec_mask is None:
         cross_spec_mask = np.ones((nsta, nsta))
     if steering_vectors is None:
-        steering_vectors = make_steering_vectors(stream, freqList, sxList, syList)
+        steering_vectors = make_steering_vectors(stream, freqList, sxList, syList, x = x, y = y)
     nf, nsx, nsy = steering_vectors.shape[:3]
     nsrc = nsx * nsy
     V = steering_vectors.reshape(nf, nsrc, nsta)

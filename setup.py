@@ -47,6 +47,7 @@ INSTALL_REQUIRES = [
     'pandas>=1.3.0', 
     'scipy>=1.3.0', 
     'matplotlib>=3.2.0', 
+    'threadpoolctl>=3.0', # optional at run time (limits BLAS threads in clean_step); cleanbf works without it
 ]
 
 TESTS_REQUIRE = ['pytest']
